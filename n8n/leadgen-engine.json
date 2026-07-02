@@ -1,0 +1,109 @@
+{
+  "name": "FlowLiftAI Lead-Gen Engine",
+  "nodes": [
+    {
+      "parameters": {"rule": {"interval": [{"field": "hours", "hoursInterval": 12}]}},
+      "name": "Schedule: Every 12h",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "url": "REPLACE_SIGNAL_SOURCE_URL",
+        "options": {}
+      },
+      "name": "HTTP: Pull Job Board / RSS Signals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0],
+      "notes": "Duplicate this node per source from docs/signal-sources.md (AllJobs RSS/search, data.gov.il new-company API, Google Maps via SerpAPI, etc.). Normalize each to {source, raw_text, company, url} with a Set node."
+    },
+    {
+      "parameters": {
+        "operation": "removeDuplicates",
+        "compare": "selectedFields",
+        "fieldsToCompare": "company"
+      },
+      "name": "Dedupe Against History",
+      "type": "n8n-nodes-base.removeDuplicates",
+      "typeVersion": 2,
+      "position": [480, 0],
+      "notes": "For cross-run dedupe, add a lookup against the Notion leads DB (company + url) before scoring — cheap and prevents re-contacting."
+    },
+    {
+      "parameters": {
+        "modelId": {"__rl": true, "value": "gpt-4.1-mini", "mode": "list"},
+        "messages": {"values": [
+          {"role": "system", "content": "={{ $vars.SCORER_PROMPT }}"},
+          {"role": "user", "content": "={{ JSON.stringify($json) }}"}
+        ]},
+        "jsonOutput": true,
+        "options": {"temperature": 0}
+      },
+      "name": "OpenAI: Score Signal",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [720, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {"number": [{"value1": "={{ $json.score }}", "operation": "largerEqual", "value2": 45}]}
+      },
+      "name": "IF: Warm or Hot (≥45)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [960, 0]
+    },
+    {
+      "parameters": {
+        "modelId": {"__rl": true, "value": "gpt-4.1", "mode": "list"},
+        "messages": {"values": [
+          {"role": "system", "content": "={{ $vars.OUTREACH_PROMPT }}"},
+          {"role": "user", "content": "=SCORE:\n{{ JSON.stringify($json) }}\n\nRAW SIGNAL:\n{{ JSON.stringify($('Dedupe Against History').item.json) }}"}
+        ]},
+        "jsonOutput": true,
+        "options": {"temperature": 0.4}
+      },
+      "name": "OpenAI: Draft Outreach (HE)",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [1200, 0]
+    },
+    {
+      "parameters": {
+        "resource": "databasePage",
+        "operation": "create",
+        "databaseId": "REPLACE_NOTION_LEADS_DB_ID",
+        "title": "={{ $('Dedupe Against History').item.json.company }} — {{ $json.tier }} ({{ $json.score }})"
+      },
+      "name": "Notion: Approval Queue",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [1440, 0],
+      "notes": "APPROVAL QUEUE — the engine STOPS here by design (חוק הספאם + quality control). Store: score JSON, draft subject/body, evidence, url. Daniel reviews each morning, edits, sends personally from Gmail. Status property: New → Approved/Sent → Replied → Meeting."
+    },
+    {
+      "parameters": {
+        "sendTo": "daniel@flowlift.ai",
+        "subject": "=Lead queue: {{ $('Dedupe Against History').item.json.company }} scored {{ $('OpenAI: Score Signal').item.json.score }}",
+        "message": "=New {{ $('OpenAI: Score Signal').item.json.tier }} lead in the Notion queue. Pain: {{ $('OpenAI: Score Signal').item.json.pain_summary_he }}"
+      },
+      "name": "Gmail: Ping Daniel (hot only)",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1680, 0],
+      "notes": "Optionally add an IF node before this to ping only on tier == hot."
+    }
+  ],
+  "connections": {
+    "Schedule: Every 12h": {"main": [[{"node": "HTTP: Pull Job Board / RSS Signals", "type": "main", "index": 0}]]},
+    "HTTP: Pull Job Board / RSS Signals": {"main": [[{"node": "Dedupe Against History", "type": "main", "index": 0}]]},
+    "Dedupe Against History": {"main": [[{"node": "OpenAI: Score Signal", "type": "main", "index": 0}]]},
+    "OpenAI: Score Signal": {"main": [[{"node": "IF: Warm or Hot (≥45)", "type": "main", "index": 0}]]},
+    "IF: Warm or Hot (≥45)": {"main": [[{"node": "OpenAI: Draft Outreach (HE)", "type": "main", "index": 0}], []]},
+    "OpenAI: Draft Outreach (HE)": {"main": [[{"node": "Notion: Approval Queue", "type": "main", "index": 0}]]},
+    "Notion: Approval Queue": {"main": [[{"node": "Gmail: Ping Daniel (hot only)", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"}
+}
